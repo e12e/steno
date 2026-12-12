@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import urllib.parse
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -19,9 +20,56 @@ from mote.constants import is_termux
 from mote.context import extract_context_from_file
 
 
+def _is_ssh_session(env: Mapping[str, str] | None = None) -> bool:
+    e = env if env is not None else os.environ
+    return bool(e.get("SSH_CONNECTION") or e.get("SSH_CLIENT") or e.get("SSH_TTY"))
+
+
+def _has_windows_interactive_desktop() -> bool:
+    """Return False when running in a non-interactive Windows session (e.g. OpenSSH / Session 0)."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return True
+        u32 = windll.user32
+        u32.GetProcessWindowStation.restype = ctypes.c_void_p
+        u32.GetUserObjectInformationW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        u32.GetUserObjectInformationW.restype = ctypes.c_int
+        hwinsta = u32.GetProcessWindowStation()
+        if not hwinsta:
+            return False
+        # USEROBJECTFLAGS { BOOL fInherit; BOOL fReserved; DWORD dwFlags; } — UOI_FLAGS=1, WSF_VISIBLE=0x1
+        buf = (ctypes.c_uint32 * 3)()
+        needed = ctypes.c_uint32(0)
+        ok = u32.GetUserObjectInformationW(
+            ctypes.c_void_p(hwinsta),
+            1,
+            ctypes.byref(buf),
+            ctypes.sizeof(buf),
+            ctypes.byref(needed),
+        )
+        if not ok:
+            return False
+        return bool(buf[2] & 0x0001)
+    except Exception:
+        return True
+
+
 def has_native_webview_backend(
     platform_str: str | None = None,
     find_spec_fn: Any = None,
+    env: Mapping[str, str] | None = None,
+    interactive_desktop: bool | None = None,
 ) -> bool:
     """Return True if a native desktop pywebview backend is available without errors.
 
@@ -35,12 +83,21 @@ def has_native_webview_backend(
     if _webview is None:
         return False
     plat = platform_str if platform_str is not None else sys.platform
-    if plat == "darwin" or plat.startswith("win") or os.name == "nt":
+    is_win = plat.startswith("win") or (platform_str is None and os.name == "nt")
+    if is_win:
+        if _is_ssh_session(env):
+            return False
+        has_desktop = interactive_desktop if interactive_desktop is not None else _has_windows_interactive_desktop()
+        return bool(has_desktop)
+    if plat == "darwin":
+        if _is_ssh_session(env):
+            return False
         return True
     if is_termux():
         return False
     if plat.startswith("linux") and find_spec_fn is None:
-        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        e = env if env is not None else os.environ
+        if not (e.get("DISPLAY") or e.get("WAYLAND_DISPLAY")):
             return False
     spec_fn = find_spec_fn if find_spec_fn is not None else importlib.util.find_spec
     return bool(spec_fn("gi") is not None or spec_fn("qtpy") is not None)
@@ -451,29 +508,40 @@ def run_browser_gui(api: Any, html_content: str) -> None:
     import webbrowser
 
     srv, _bridge, url = create_browser_gui_server(api, html_content, port=None)
-    print(
-        f"==> Starting Steno Web UI (ChromeOS / Linux browser mode): {url}\n"
-        f"    Open {url} in your browser if it does not open automatically. Press Ctrl+C to quit.",
-        flush=True,
-    )
+    is_ssh = _is_ssh_session()
+    port_num = srv.server_address[1] if srv is not None else 8080
+    if is_ssh:
+        print(
+            f"==> Starting Steno Web UI (SSH / headless browser mode): {url}\n"
+            f"    Forward the port to open locally: ssh -L {port_num}:127.0.0.1:{port_num} <host>\n"
+            f"    For CLI usage instead, run with --help or pass an audio file. Press Ctrl+C to quit.",
+            flush=True,
+        )
+    else:
+        print(
+            f"==> Starting Steno Web UI (browser mode): {url}\n"
+            f"    Open {url} in your browser if it does not open automatically. Press Ctrl+C to quit.",
+            flush=True,
+        )
     opened = False
-    for opener in ("garcon-url-handler", "termux-open-url", "xdg-open"):
-        if shutil.which(opener):
+    if not is_ssh and (os.name != "nt" or _has_windows_interactive_desktop()):
+        for opener in ("garcon-url-handler", "termux-open-url", "xdg-open"):
+            if shutil.which(opener):
+                try:
+                    subprocess.Popen(
+                        [opener, url],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    opened = True
+                    break
+                except Exception:
+                    pass
+        if not opened:
             try:
-                subprocess.Popen(
-                    [opener, url],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                opened = True
-                break
+                webbrowser.open(url)
             except Exception:
                 pass
-    if not opened:
-        try:
-            webbrowser.open(url)
-        except Exception:
-            pass
 
     try:
         srv.serve_forever()

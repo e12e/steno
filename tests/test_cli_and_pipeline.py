@@ -1459,6 +1459,53 @@ class TestAARv030SecurityAndReliabilityFixes(unittest.TestCase):
         self.assertIn("STENO_DEV_TEMPLATES", dist_py)
         self.assertIn("import static_ffmpeg", dist_py)
 
+    def test_has_native_webview_backend_disables_native_gui_on_ssh_and_headless_windows(self) -> None:
+        fake_webview = mock.MagicMock()
+        with mock.patch.dict(sys.modules, {"webview": fake_webview}):
+            # Windows SSH or non-interactive WindowStation (e.g. OpenSSH / Session 0) must fall back to browser UI
+            self.assertFalse(
+                mote_gui.has_native_webview_backend(
+                    platform_str="win32",
+                    env={"SSH_CONNECTION": "10.0.0.2 54321 10.0.0.1 22"},
+                    interactive_desktop=True,
+                )
+            )
+            self.assertFalse(
+                mote_gui.has_native_webview_backend(
+                    platform_str="win32",
+                    env={},
+                    interactive_desktop=False,
+                )
+            )
+            self.assertTrue(
+                mote_gui.has_native_webview_backend(
+                    platform_str="win32",
+                    env={},
+                    interactive_desktop=True,
+                )
+            )
+            # macOS SSH must also fall back to browser UI
+            self.assertFalse(
+                mote_gui.has_native_webview_backend(
+                    platform_str="darwin",
+                    env={"SSH_CLIENT": "10.0.0.2 54321 22"},
+                )
+            )
+            self.assertTrue(
+                mote_gui.has_native_webview_backend(
+                    platform_str="darwin",
+                    env={},
+                )
+            )
+            # Explicit linux platform_str must not be overridden by Windows host os.name
+            self.assertFalse(
+                mote_gui.has_native_webview_backend(
+                    platform_str="linux",
+                    find_spec_fn=lambda _name: None,
+                    env={},
+                )
+            )
+
 
 class TestSyntheticE2E(unittest.TestCase):
     @unittest.skipUnless(
