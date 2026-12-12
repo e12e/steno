@@ -312,24 +312,25 @@ class TestGherkinBDDScenarios(unittest.TestCase):
                     "https://github.com/e12e/steno/releases/latest/download/steno.py",
                     install_sh.read_text(encoding="utf-8"),
                 )
-                with tempfile.TemporaryDirectory() as tmp:
-                    env = os.environ.copy()
-                    env["STENO_INSTALL_DIR"] = str(Path(tmp) / "share" / "steno")
-                    env["STENO_BIN_DIR"] = str(Path(tmp) / "bin")
-                    env["STENO_SOURCE_FILE"] = str(dist_steno)
-                    env["STENO_SKIP_UV_WARMUP"] = "1"
-                    proc = subprocess.run(
-                        ["/bin/sh", str(install_sh)],
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    self.assertEqual(proc.returncode, 0, msg=f"install.sh failed: {proc.stderr}\n{proc.stdout}")
-                    installed_bin = Path(tmp) / "bin" / "steno"
-                    installed_script = Path(tmp) / "share" / "steno" / "steno.py"
-                    self.assertTrue(installed_bin.is_file(), "install.sh did not create bin/steno wrapper")
-                    self.assertTrue(installed_script.is_file(), "install.sh did not copy steno.py")
+                if os.name == "posix":
+                    with tempfile.TemporaryDirectory() as tmp:
+                        env = os.environ.copy()
+                        env["STENO_INSTALL_DIR"] = str(Path(tmp) / "share" / "steno")
+                        env["STENO_BIN_DIR"] = str(Path(tmp) / "bin")
+                        env["STENO_SOURCE_FILE"] = str(dist_steno)
+                        env["STENO_SKIP_UV_WARMUP"] = "1"
+                        proc = subprocess.run(
+                            ["/bin/sh", str(install_sh)],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(proc.returncode, 0, msg=f"install.sh failed: {proc.stderr}\n{proc.stdout}")
+                        installed_bin = Path(tmp) / "bin" / "steno"
+                        installed_script = Path(tmp) / "share" / "steno" / "steno.py"
+                        self.assertTrue(installed_bin.is_file(), "install.sh did not create bin/steno wrapper")
+                        self.assertTrue(installed_script.is_file(), "install.sh did not copy steno.py")
             elif step == "And www/rec/install.ps1 and www/rec/steno.cmd provide zero-Python Windows installation and double-click launch":
                 www_rec_dir = ctx["www_rec_dir"]
                 assert isinstance(www_rec_dir, Path)
@@ -490,28 +491,31 @@ class TestGherkinBDDScenarios(unittest.TestCase):
                     self.assertTrue(Path(res_tmx["launcher_path"]).is_file())
                     self.assertTrue(Path(res_tmx["desktop_entry"]).is_file())
 
-                    # Execute steno.com under simulated Termux environment (--self-test)
-                    env_tmx = os.environ.copy()
-                    env_tmx["HOME"] = str(tmp_path)
-                    env_tmx["TERMUX_VERSION"] = "0.118.1"
-                    env_tmx["PREFIX"] = str(fake_prefix)
-                    env_tmx["PATH"] = f"{fake_prefix / 'bin'}:/usr/bin:/bin"
-                    env_tmx["STENO_INSTALL_DIR"] = str(tmp_path / "steno_app")
-                    proc = subprocess.run(
-                        [str(fake_sh), str(ctx["dist_com"]), "--self-test"],
-                        env=env_tmx,
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    self.assertEqual(proc.returncode, 0, msg=f"Termux steno.com failed: {proc.stderr}\n{proc.stdout}")
-                    self.assertIn("SELF_TEST_OK", proc.stdout)
+                    # Execute steno.com under simulated Termux environment (--self-test) on POSIX
+                    if os.name == "posix":
+                        env_tmx = os.environ.copy()
+                        env_tmx["HOME"] = str(tmp_path)
+                        env_tmx["TERMUX_VERSION"] = "0.118.1"
+                        env_tmx["PREFIX"] = str(fake_prefix)
+                        env_tmx["PATH"] = f"{fake_prefix / 'bin'}:/usr/bin:/bin"
+                        env_tmx["STENO_INSTALL_DIR"] = str(tmp_path / "steno_app")
+                        proc = subprocess.run(
+                            [str(fake_sh), str(ctx["dist_com"]), "--self-test"],
+                            env=env_tmx,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(proc.returncode, 0, msg=f"Termux steno.com failed: {proc.stderr}\n{proc.stdout}")
+                        self.assertIn("SELF_TEST_OK", proc.stdout)
             elif step == "And the Windows PE32+ code section in steno.com imports KERNEL32.dll and msvcrt.dll to extract and launch steno.py on amd64 and arm64":
+                import ast
                 import base64
                 import re
                 import struct
 
                 com_bytes = ctx["com_bytes"]
+                py_text = str(ctx["py_text"])
                 assert isinstance(com_bytes, bytes)
                 e_lfanew = struct.unpack_from("<I", com_bytes, 0x3C)[0]
                 # DataDirectory[1] (Import Table RVA & Size) is at optional header offset 112 + 8 = 120
@@ -531,6 +535,43 @@ class TestGherkinBDDScenarios(unittest.TestCase):
                 ps_script = base64.b64decode(m_enc.group(1)).decode("utf-16le")
                 self.assertIn("& uv run --python 3.12 --script $p @g", ps_script)
                 self.assertNotIn('iex "uv run', ps_script)
+
+                # Verify the PowerShell marker extracts the exact steno.py payload (not the POSIX sed header)
+                m_marker = re.search(r'\$m="([^"]+)";', ps_script)
+                self.assertIsNotNone(m_marker, "PowerShell launcher must define payload marker $m")
+                assert m_marker is not None
+                ps_marker = m_marker.group(1).replace("`n", "\n")
+                decoded_com = com_bytes.decode("utf-8", errors="replace")
+                idx = decoded_com.find(ps_marker)
+                self.assertGreater(idx, e_lfanew, "Payload marker matched inside POSIX header before PE section")
+                extracted_py = decoded_com[idx + len(ps_marker) :]
+                self.assertEqual(extracted_py, py_text)
+                ast.parse(extracted_py)
+
+                if sys.platform == "win32":
+                    import subprocess
+
+                    with tempfile.TemporaryDirectory() as win_tmp:
+                        env_win = os.environ.copy()
+                        env_win["STENO_INSTALL_DIR"] = win_tmp
+                        proc_win = subprocess.run(
+                            [str(ctx["dist_com"]), "--self-test"],
+                            env=env_win,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(
+                            proc_win.returncode,
+                            0,
+                            msg=f"Windows steno.com failed: {proc_win.stderr}\n{proc_win.stdout}",
+                        )
+                        self.assertIn("SELF_TEST_OK", proc_win.stdout)
+                        extracted_path = Path(win_tmp) / "steno.py"
+                        self.assertTrue(extracted_path.is_file())
+                        dist_py = ctx["dist_py"]
+                        assert isinstance(dist_py, Path)
+                        self.assertEqual(extracted_path.read_bytes(), dist_py.read_bytes())
             elif step == "Given a ChromeOS Crostini or Linux environment where neither gi (GTK) nor qtpy (Qt) is installed":
                 has_fn = getattr(mote_gui, "has_native_webview_backend", None)
                 self.assertTrue(callable(has_fn), "mote.gui.has_native_webview_backend is missing")

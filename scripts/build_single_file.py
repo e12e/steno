@@ -316,7 +316,7 @@ def generate_cosmopolitan_ape_binary(py_content: str | None = None) -> bytes:
     header_padded = header_part.ljust(e_lfanew, b" ")
 
     # 4. Bytes 0x800..0xFFF: 64-bit Windows PE32+ (x86_64 / ARM64 Prism) Header + Section Table
-    raw_code_size = 0x0C00
+    raw_code_size = 0x1000
     pe_sig = b"PE\x00\x00"
     coff_hdr = struct.pack(
         "<HHIIIHH",
@@ -375,7 +375,7 @@ def generate_cosmopolitan_ape_binary(py_content: str | None = None) -> bytes:
     )
     pe_headers_block = (pe_sig + coff_hdr + opt_hdr + sec_hdr).ljust(0x0800, b"\x00")
 
-    # 5. Build x86_64 Windows launcher stub + Import Table at RVA 0x1000..0x1BFF
+    # 5. Build x86_64 Windows launcher stub + Import Table at RVA 0x1000..0x1FFF
     # Imports:
     #   KERNEL32.dll: GetModuleFileNameW (IAT 0x10E0), GetCommandLineW (IAT 0x10E8), SetEnvironmentVariableW (IAT 0x10F0)
     #   msvcrt.dll:   system (IAT 0x1110)
@@ -433,14 +433,15 @@ def generate_cosmopolitan_ape_binary(py_content: str | None = None) -> bytes:
     )
     ps_bootstrap = (
         "$ErrorActionPreference='Stop';"
-        "$d=Join-Path $env:LOCALAPPDATA 'Steno';"
+        "$d=if($env:STENO_INSTALL_DIR){$env:STENO_INSTALL_DIR}else{Join-Path $env:LOCALAPPDATA 'Steno'};"
         "New-Item -ItemType Directory -Force -Path $d|Out-Null;"
         "$p=Join-Path $d 'steno.py';"
         "$u8=New-Object System.Text.UTF8Encoding($false);"
         "$r=[IO.File]::ReadAllText($env:STENO_SELF,$u8);"
-        "$m='# === STENO_PAYLOAD_BEGIN ===';"
-        "$i=$r.IndexOf($m);"
-        "if($i -ge 0){[IO.File]::WriteAllText($p,$r.Substring($i+$m.Length).TrimStart(),$u8)};"
+        "$m=\"`n#!/bin/sh`n# === STENO_PAYLOAD_BEGIN ===`n\";"
+        "$i=$r.IndexOf($m,[StringComparison]::Ordinal);"
+        "if($i -lt 0){throw 'Payload marker not found'};"
+        "[IO.File]::WriteAllText($p,$r.Substring($i+$m.Length),$u8);"
         "$env:PATH=\"$env:USERPROFILE\\.local\\bin;$env:LOCALAPPDATA\\uv\\bin;$env:LOCALAPPDATA\\Microsoft\\WinGet\\Links;$env:PATH\";"
         "if(-not(Get-Command uv -ErrorAction SilentlyContinue)){irm https://astral.sh/uv/install.ps1|iex};"
         "$c=[string]$env:STENO_CMDLINE;"
@@ -479,7 +480,8 @@ def build() -> int:
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     print(f"==> Bygger universell enkeltfil: {DIST_FILE}")
     out_content = generate_single_file_content()
-    DIST_FILE.write_text(out_content, encoding="utf-8")
+    out_bytes = out_content.encode("utf-8")
+    DIST_FILE.write_bytes(out_bytes)
     DIST_FILE.chmod(0o755)
 
     com_bytes = generate_cosmopolitan_ape_binary(out_content)
@@ -487,10 +489,11 @@ def build() -> int:
     DIST_COM_FILE.chmod(0o755)
 
     sha_com = hashlib.sha256(com_bytes).hexdigest()
-    sha_py = hashlib.sha256(out_content.encode("utf-8")).hexdigest()
+    sha_py = hashlib.sha256(out_bytes).hexdigest()
     DIST_SHA256_FILE.write_text(
         f"{sha_com}  {DIST_COM_FILE.name}\n{sha_py}  {DIST_FILE.name}\n",
         encoding="utf-8",
+        newline="\n",
     )
     print(
         f"==> Ferdig bygget og AST-verifisert! "
