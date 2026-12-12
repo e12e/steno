@@ -123,7 +123,7 @@ make check
 make build
 
 # Publiser ny GitHub Release (bygger, tester, oppdaterer Latest og sletter eldre utgivelser/tagger):
-git tag v0.3.2 && git push github v0.3.2
+git tag v0.3.3 && git push github v0.3.3
 ```
 
 ---
